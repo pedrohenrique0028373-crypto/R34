@@ -1,0 +1,102 @@
+name: Windows 11 Virtual PC (Web VNC)
+
+on:
+  workflow_dispatch:
+    inputs:
+      instance_number:
+        description: 'Instance Number (1-10)'
+        required: true
+        default: '1'
+        type: string
+
+jobs:
+  deploy-win11-vnc:
+    # Importante: para rodar Windows com KVM, precisamos de um runner Linux com suporte a virtualização.
+    # O ubuntu-latest padrão do GitHub Actions pode não ter /dev/kvm exposto. 
+    # Se falhar, será necessário um self-hosted runner ou uma máquina no Azure (conforme discutido).
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Install Cloudflared (Túnel Público)
+      run: |
+        # Instala o cloudflared para criar um link público para o VNC
+        wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+        sudo dpkg -i cloudflared-linux-amd64.deb
+        rm cloudflared-linux-amd64.deb
+
+    - name: Start Windows 11 Container with Web VNC
+      run: |
+        # Sobe o Windows 11 em um container Docker com o visualizador web (noVNC) embutido.
+        # A porta 8006 do container é mapeada para a porta 8006 do host.
+        # O Cloudflare Tunnel vai apontar para http://localhost:8006
+        docker run -d --name win11 \
+          --device=/dev/kvm \
+          --device=/dev/net/tun \
+          --cap-add NET_ADMIN \
+          -p 8006:8006 \
+          -e VERSION="11" \
+          -e RAM_SIZE="8G" \
+          -e CPU_CORES="4" \
+          -v "${PWD}/windows:/storage" \
+          --stop-timeout 120 \
+          dockurr/windows:latest [citation:5][citation:9]
+
+        echo "Aguardando o Windows iniciar (isso pode levar alguns minutos)..."
+        sleep 180 # Aguarda 3 minutos para o boot inicial
+
+    - name: Create Public Tunnel (Cloudflare Quick Tunnel)
+      run: |
+        # Cria um túnel público gratuito (não requer conta Cloudflare).
+        # A URL será algo como https://random-words.trycloudflare.com
+        # O comando roda em background e salva o log.
+        cloudflared tunnel --url http://localhost:8006 > cloudflared.log 2>&1 &
+        
+        echo "Aguardando o túnel ser criado..."
+        sleep 15
+        
+        # Extrai a URL pública do log do cloudflared
+        TUNNEL_URL=$(grep -o 'https://.*\.trycloudflare\.com' cloudflared.log | head -1)
+        
+        if [ -z "$TUNNEL_URL" ]; then
+          echo "ERRO: Não foi possível criar o túnel. Verifique o log:"
+          cat cloudflared.log
+          exit 1
+        fi
+        
+        echo "========================================================"
+        echo "✅ SEU PC VIRTUAL ESTÁ PRONTO!"
+        echo "🔗 Acesse este link no navegador: $TUNNEL_URL"
+        echo "🖥️  Você verá o Windows 11 e poderá interagir com ele."
+        echo "========================================================"
+        
+        # Salva a URL para o próximo step
+        echo "TUNNEL_URL=$TUNNEL_URL" >> $GITHUB_ENV
+
+    - name: Show Connection Link
+      run: |
+        echo "### 🖥️ Windows 11 Virtual PC" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "**Clique no link abaixo para acessar seu PC Virtual:**" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "👉 **[${{ env.TUNNEL_URL }}](${{ env.TUNNEL_URL }})**" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "> O link é público e temporário. Ele expira quando este workflow for encerrado." >> $GITHUB_STEP_SUMMARY
+
+    - name: Keep Session Alive (Manter o PC Ligado)
+      run: |
+        echo "PC Virtual rodando. O link estará ativo enquanto este job estiver em execução."
+        echo "Para desligar, cancele o workflow manualmente."
+        # Loop infinito para manter o job ativo (até o timeout de 360 minutos)
+        while true; do
+          sleep 300
+          # Verifica se o container ainda está rodando
+          if ! docker ps | grep -q win11; then
+            echo "ERRO: O container do Windows parou inesperadamente."
+            exit 1
+          fi
+          echo "Heartbeat: $(date) - Container OK"
+        done
